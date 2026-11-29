@@ -11,6 +11,7 @@
 
 ## Table of Contents
 
+- [What's New in v1.2.2](#whats-new-in-v122)
 - [What's New in v1.2.1](#whats-new-in-v121)
 - [What's New in v1.2.0](#whats-new-in-v110)
 - [Overview](#overview)
@@ -32,6 +33,14 @@
 - [Broker Compatibility](#broker-compatibility)
 - [License](#license)
 - [Contact](#contact)
+
+---
+
+## What's New in v1.2.2
+
+- **Fail-closed `requireSignature(true)` & single-message OTA verification**: Maps `requireSignature(true)` to `SECURITY_ECDSA_SHA256` (when a public key is configured) or `SECURITY_HMAC_SHA256` instead of overwriting `_securityMode` with unkeyed `SECURITY_SHA256`, enforces cryptographic verification (`SECURITY_ECDSA_SHA256`, `SECURITY_HMAC_SHA256`, and `SECURITY_SHA256`) in single-message `_performOTAUpdateESPIDF()` before flashing, and fails closed in the legacy `verifyFirmwareSignature(const String&)` overload.
+- **Constant-time HMAC comparison & Base64 bounds**: Uses constant-time hex digest comparison in `verifyFirmwareSignature()` and `_verifyHmacFinal()`, stops logging computed HMAC digests on mismatch, and guards `calculateBase64DecodedSize()` against short-input unsigned underflow.
+- **Manifest metadata synchronization**: Added `"license": "MIT"` and `"headers": ["MQTTOTA.h"]` to `library.json` and synchronized `MQTT_OTA_VERSION`, `library.properties`, and `library.json` to `1.2.2`.
 
 ---
 

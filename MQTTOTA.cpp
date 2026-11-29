@@ -155,7 +155,11 @@ void MQTTOTA::setSecurityMode(OTASecurityMode mode) {
 
 void MQTTOTA::requireSignature(bool required) {
   _requireSig = required;
-  _securityMode = required ? SECURITY_SHA256 : SECURITY_NONE;
+  if (!required) {
+    _securityMode = SECURITY_NONE;
+  } else if (_securityMode < SECURITY_HMAC_SHA256) {
+    _securityMode = !_publicKey.isEmpty() ? SECURITY_ECDSA_SHA256 : SECURITY_HMAC_SHA256;
+  }
   Serial.printf("[MQTTOTA] Signature requirement: %s (mapped to mode %d)\n",
                 required ? "ON" : "OFF", _securityMode);
 }
@@ -252,6 +256,9 @@ void MQTTOTA::_processOTAMessage(const String &message) {
   JsonObjectConst details = doc["Details"];
   String firmwareVersion = details["FirmwareVersion"] | "";
   String base64Data = details["Base64"] | "";
+  _otaContext.expectedSha256 = details["checksum"] | details["sha256"] | "";
+  _otaContext.expectedHmac = details["hmac_sig"] | "";
+  _otaContext.expectedEcdsa = details["ecdsa_sig"] | "";
 
   if (firmwareVersion.isEmpty() || base64Data.isEmpty()) {
     Serial.println("[MQTTOTA] Incomplete OTA data");
@@ -716,6 +723,45 @@ bool MQTTOTA::_performOTAUpdateESPIDF(const String &base64Data,
   Serial.printf("[MQTTOTA] Decoded: %d B, free heap: %u\n",
                 decodedData.length(), ESP.getFreeHeap());
 
+  const uint8_t *fullRaw = (const uint8_t *)decodedData.c_str();
+  size_t fullLen = decodedData.length();
+  if (_securityMode == SECURITY_ECDSA_SHA256) {
+    if (_otaContext.expectedEcdsa.isEmpty()) {
+      _publishError("No ecdsa_sig provided for SECURITY_ECDSA_SHA256", firmwareVersion);
+      return false;
+    }
+    mbedtls_sha256_init(&_otaContext.sha256_ctx);
+    mbedtls_sha256_starts(&_otaContext.sha256_ctx, 0);
+    mbedtls_sha256_update(&_otaContext.sha256_ctx, fullRaw, fullLen);
+    mbedtls_sha256_finish(&_otaContext.sha256_ctx, _otaContext.finalDigest);
+    mbedtls_sha256_free(&_otaContext.sha256_ctx);
+    _otaContext.sha256_active = true;
+    _otaContext.sha256_finished = true;
+    bool ecdsaOk = _verifyEcdsaFinal(_otaContext.expectedEcdsa);
+    _otaContext.sha256_active = false;
+    _otaContext.sha256_finished = false;
+    if (!ecdsaOk) {
+      _publishError("ECDSA signature mismatch — firmware rejected", firmwareVersion);
+      return false;
+    }
+  } else if (_securityMode == SECURITY_HMAC_SHA256 || _requireSig) {
+    if (_otaContext.expectedHmac.isEmpty() || _hmacKeyLen == 0 ||
+        !verifyFirmwareSignature(fullRaw, fullLen, _otaContext.expectedHmac)) {
+      _publishError("HMAC verification failed — firmware rejected", firmwareVersion);
+      return false;
+    }
+  } else if (_securityMode == SECURITY_SHA256) {
+    if (_otaContext.expectedSha256.isEmpty() ||
+        !_validateChecksum(decodedData, _otaContext.expectedSha256)) {
+      _publishError("SHA-256 verification failed — firmware rejected", firmwareVersion);
+      return false;
+    }
+  } else if (!_otaContext.expectedSha256.isEmpty() &&
+             !_validateChecksum(decodedData, _otaContext.expectedSha256)) {
+    _publishError("SHA-256 mismatch — firmware rejected", firmwareVersion);
+    return false;
+  }
+
   const esp_partition_t *update_partition =
       esp_ota_get_next_update_partition(nullptr);
   if (!update_partition) {
@@ -967,11 +1013,25 @@ String MQTTOTA::_hmacSha256Hex(const uint8_t *data, size_t len) const {
   return String(hex);
 }
 
+static bool constantTimeHexEqualsOta(const char *a, size_t aLen,
+                                     const char *b, size_t bLen) {
+  if (!a || !b || aLen == 0 || aLen != bLen) {
+    return false;
+  }
+  uint8_t diff = 0;
+  for (size_t i = 0; i < aLen; ++i) {
+    uint8_t ca = (uint8_t)tolower((unsigned char)a[i]);
+    uint8_t cb = (uint8_t)tolower((unsigned char)b[i]);
+    diff |= (uint8_t)(ca ^ cb);
+  }
+  return diff == 0;
+}
+
 // New public overload: raw bytes + expected hex
 bool MQTTOTA::verifyFirmwareSignature(const uint8_t *data, size_t len,
                                       const String &expectedHex) {
   if (expectedHex.isEmpty()) {
-    if (_requireSig) {
+    if (_requireSig || _securityMode >= SECURITY_HMAC_SHA256) {
       Serial.println("[MQTTOTA] ERROR: signature required but not provided");
       return false;
     }
@@ -984,34 +1044,28 @@ bool MQTTOTA::verifyFirmwareSignature(const uint8_t *data, size_t len,
   }
 
   String computed = _hmacSha256Hex(data, len);
-  bool ok = computed.equalsIgnoreCase(expectedHex);
+  bool ok = constantTimeHexEqualsOta(computed.c_str(), computed.length(),
+                                     expectedHex.c_str(), expectedHex.length());
 
   if (!ok) {
-    Serial.printf("[MQTTOTA] HMAC mismatch\n  expected: %s\n  computed: %s\n",
-                  expectedHex.c_str(), computed.c_str());
+    Serial.println("[MQTTOTA] HMAC mismatch");
   } else {
     Serial.println("[MQTTOTA] HMAC OK");
   }
   return ok;
 }
 
-// Legacy overload: kept for backward compatibility (does nothing useful without
-// data)
+// Legacy overload: fails closed whenever signature verification or an HMAC key is configured
 bool MQTTOTA::verifyFirmwareSignature(const String &signature) {
+  if (_requireSig || _securityMode >= SECURITY_HMAC_SHA256 || _hmacKeyLen > 0) {
+    Serial.println("[MQTTOTA] ERROR: verifyFirmwareSignature(signature) cannot verify HMAC without firmware bytes; rejecting.");
+    return false;
+  }
   if (signature.isEmpty()) {
-    if (_requireSig) {
-      Serial.println("[MQTTOTA] ERROR: signature required but not provided");
-      return false;
-    }
     Serial.println("[MQTTOTA] WARNING: no signature provided");
     return true;
   }
-  // Without raw data we cannot compute HMAC — accept if a key is not set
-  if (_hmacKeyLen == 0)
-    return true;
-  Serial.println("[MQTTOTA] WARNING: use verifyFirmwareSignature(data, len, "
-                 "hex) for HMAC check");
-  return true;
+  return false;
 }
 
 // getFreeOTASpace()
@@ -1241,10 +1295,10 @@ bool MQTTOTA::_verifyHmacFinal(const String &expectedHex) {
     snprintf(&hex[i * 2], 3, "%02x", digest[i]);
   }
 
-  bool ok = expectedHex.equalsIgnoreCase(String(hex));
+  bool ok = constantTimeHexEqualsOta(hex, MQTT_OTA_HASH_LEN * 2,
+                                     expectedHex.c_str(), expectedHex.length());
   if (!ok) {
-    Serial.printf("[MQTTOTA] HMAC MISMATCH\n  expected: %s\n  computed: %s\n",
-                  expectedHex.c_str(), hex);
+    Serial.println("[MQTTOTA] HMAC MISMATCH");
   }
   return ok;
 }
@@ -1303,12 +1357,15 @@ String MQTTOTA::_generateDeviceID() {
 
 size_t MQTTOTA::calculateBase64DecodedSize(const String &encoded) {
   size_t len = encoded.length();
+  if (len < 2)
+    return 0;
   size_t padding = 0;
-  if (len > 0 && encoded.charAt(len - 1) == '=')
+  if (encoded.charAt(len - 1) == '=')
     padding++;
-  if (len > 1 && encoded.charAt(len - 2) == '=')
+  if (encoded.charAt(len - 2) == '=')
     padding++;
-  return (len * 3) / 4 - padding;
+  size_t raw = (len * 3) / 4;
+  return raw > padding ? (raw - padding) : 0;
 }
 
 bool MQTTOTA::checkFirmwareCompatibility(const String &newVersion) {
