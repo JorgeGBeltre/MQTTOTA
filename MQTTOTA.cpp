@@ -134,22 +134,47 @@ void MQTTOTA::setMQTTConfig(
 void MQTTOTA::setSecurityKey(const char *key) {
   if (!key)
     return;
-  _hmacKeyLen = strlen(key);
-  if (_hmacKeyLen > sizeof(_hmacKey))
-    _hmacKeyLen = sizeof(_hmacKey);
-  memcpy(_hmacKey, key, _hmacKeyLen);
-  Serial.printf("[MQTTOTA] Security key set (%zu bytes)\n", _hmacKeyLen);
+  size_t rawLen = strlen(key);
+  memset(_hmacKey, 0, sizeof(_hmacKey));
+  if (rawLen > sizeof(_hmacKey)) {
+    mbedtls_sha256_context sha;
+    mbedtls_sha256_init(&sha);
+    mbedtls_sha256_starts(&sha, 0);
+    mbedtls_sha256_update(&sha, (const unsigned char *)key, rawLen);
+    mbedtls_sha256_finish(&sha, _hmacKey);
+    mbedtls_sha256_free(&sha);
+    _hmacKeyLen = MQTT_OTA_HASH_LEN;
+  } else {
+    _hmacKeyLen = rawLen;
+    if (_hmacKeyLen > 0) {
+      memcpy(_hmacKey, key, _hmacKeyLen);
+    }
+  }
+  if (_hmacKeyLen > 0) {
+    _requireSig = true;
+    if (_securityMode < SECURITY_HMAC_SHA256) {
+      _securityMode = SECURITY_HMAC_SHA256;
+    }
+  }
+  Serial.printf("[MQTTOTA] Security key set (%zu bytes, mode=%d)\n",
+                _hmacKeyLen, _securityMode);
 }
 
 void MQTTOTA::setPublicKey(const char *pemKey) {
   if (pemKey) {
     _publicKey = String(pemKey);
+    _publicKey.trim();
+    if (!_publicKey.isEmpty()) {
+      _requireSig = true;
+      _securityMode = SECURITY_ECDSA_SHA256;
+    }
     Serial.println("[MQTTOTA] ECDSA Public Key set");
   }
 }
 
 void MQTTOTA::setSecurityMode(OTASecurityMode mode) {
   _securityMode = mode;
+  _requireSig = (mode >= SECURITY_HMAC_SHA256);
   Serial.printf("[MQTTOTA] Security mode set to: %d\n", _securityMode);
 }
 
@@ -265,6 +290,11 @@ void MQTTOTA::_processOTAMessage(const String &message) {
     return;
   }
 
+  if (!_checkFirmwareVersion(firmwareVersion)) {
+    _publishError("Firmware version unchanged or downgrade rejected", firmwareVersion);
+    return;
+  }
+
   if (!_validateFirmwareData(base64Data))
     return;
 
@@ -358,6 +388,11 @@ void MQTTOTA::_processOTAChunk(const String &message) {
           "[MQTTOTA] OTA already in progress — ignoring new chunk 1");
       return;
     }
+    if (!_checkFirmwareVersion(chunk.firmwareVersion)) {
+      _publishError("Firmware version unchanged or downgrade rejected",
+                    chunk.firmwareVersion);
+      return;
+    }
     if (!_startChunkedOTA(chunk))
       return;
   }
@@ -396,6 +431,32 @@ void MQTTOTA::_processOTAChunk(const String &message) {
 bool MQTTOTA::_startChunkedOTA(const OTAChunkData &chunk) {
   Serial.printf("[MQTTOTA] Starting chunked OTA — version=%s parts=%d\n",
                 chunk.firmwareVersion.c_str(), chunk.totalParts);
+
+  // Fail closed BEFORE erasing/opening any flash OTA partition
+  if (_requireSig && _securityMode < SECURITY_HMAC_SHA256) {
+    _publishError("Signature required by policy", chunk.firmwareVersion);
+    _setState(OTA_STATE_ERROR);
+    return false;
+  }
+  if (_securityMode == SECURITY_ECDSA_SHA256 &&
+      (chunk.ecdsaSig.isEmpty() || _publicKey.isEmpty())) {
+    _publishError("Missing ecdsa_sig or public key before OTA start",
+                  chunk.firmwareVersion);
+    _setState(OTA_STATE_ERROR);
+    return false;
+  }
+  if (_securityMode == SECURITY_HMAC_SHA256 &&
+      (chunk.hmacSig.isEmpty() || _hmacKeyLen == 0)) {
+    _publishError("Missing hmac_sig or security key before OTA start",
+                  chunk.firmwareVersion);
+    _setState(OTA_STATE_ERROR);
+    return false;
+  }
+  if (_securityMode == SECURITY_SHA256 && chunk.checksum.isEmpty()) {
+    _publishError("Missing sha256 before OTA start", chunk.firmwareVersion);
+    _setState(OTA_STATE_ERROR);
+    return false;
+  }
 
   _setState(OTA_STATE_RECEIVING);
 
@@ -544,6 +605,14 @@ void MQTTOTA::_completeChunkedOTA(const OTAChunkData &chunk) {
   _setState(OTA_STATE_VALIDATING);
 
   _finishSha256Digest(); // finalize the digest once
+
+  if (_requireSig && _securityMode < SECURITY_HMAC_SHA256) {
+    _publishError("Signature required by policy — firmware rejected",
+                  chunk.firmwareVersion);
+    _cleanupChunkedOTA();
+    _setState(OTA_STATE_ERROR);
+    return;
+  }
 
   if (_securityMode == SECURITY_ECDSA_SHA256) {
     if (_otaContext.expectedEcdsa.isEmpty()) {
@@ -1093,6 +1162,11 @@ bool MQTTOTA::_processImageHeader(const uint8_t *data, size_t data_len) {
   memcpy(&appDesc,
          data + sizeof(esp_image_header_t) + sizeof(esp_image_segment_header_t),
          sizeof(esp_app_desc_t));
+  if (appDesc.magic_word != ESP_APP_DESC_MAGIC_WORD) {
+    Serial.printf("[MQTTOTA] Bad app_desc magic: 0x%08X\n",
+                  (unsigned)appDesc.magic_word);
+    return false;
+  }
   Serial.printf("[MQTTOTA] Firmware version: %s  IDF: %s\n", appDesc.version,
                 appDesc.idf_ver);
   return true;
@@ -1140,10 +1214,64 @@ bool MQTTOTA::_validatePartitionWrite() {
 
 // Version / rollback helpers
 
+static bool _looksLikeSemVerOta(const String &v) {
+  String s = v;
+  s.trim();
+  if (s.startsWith("v") || s.startsWith("V"))
+    s = s.substring(1);
+  return s.length() > 0 && isdigit((unsigned char)s[0]);
+}
+
+static int _compareSemVerOta(const String &aRaw, const String &bRaw) {
+  auto clean = [](String s) -> String {
+    s.trim();
+    if (s.startsWith("v") || s.startsWith("V"))
+      s = s.substring(1);
+    int dash = s.indexOf('-');
+    if (dash >= 0)
+      s = s.substring(0, dash);
+    int plus = s.indexOf('+');
+    if (plus >= 0)
+      s = s.substring(0, plus);
+    return s;
+  };
+  String a = clean(aRaw);
+  String b = clean(bRaw);
+  int ai = 0, bi = 0;
+  for (int part = 0; part < 4; ++part) {
+    long av = 0, bv = 0;
+    if (ai < (int)a.length()) {
+      int dot = a.indexOf('.', ai);
+      String seg = (dot < 0) ? a.substring(ai) : a.substring(ai, dot);
+      av = seg.toInt();
+      ai = (dot < 0) ? (int)a.length() : (dot + 1);
+    }
+    if (bi < (int)b.length()) {
+      int dot = b.indexOf('.', bi);
+      String seg = (dot < 0) ? b.substring(bi) : b.substring(bi, dot);
+      bv = seg.toInt();
+      bi = (dot < 0) ? (int)b.length() : (dot + 1);
+    }
+    if (av != bv)
+      return (av > bv) ? 1 : -1;
+  }
+  return 0;
+}
+
 bool MQTTOTA::_checkFirmwareVersion(const String &newVersion) {
   if (!_otaContext.versionCheckEnabled)
     return true;
-  return (newVersion != _firmwareVersion && !newVersion.isEmpty());
+  if (newVersion.isEmpty() || newVersion == _firmwareVersion)
+    return false;
+  if (!_otaContext.allowDowngrade && _looksLikeSemVerOta(_firmwareVersion) &&
+      _looksLikeSemVerOta(newVersion)) {
+    if (_compareSemVerOta(newVersion, _firmwareVersion) <= 0) {
+      Serial.printf("[MQTTOTA] Anti-downgrade rejected target '%s' (current '%s')\n",
+                    newVersion.c_str(), _firmwareVersion.c_str());
+      return false;
+    }
+  }
+  return true;
 }
 
 bool MQTTOTA::_checkRollbackProtection() {

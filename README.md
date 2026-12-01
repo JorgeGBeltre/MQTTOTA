@@ -11,6 +11,7 @@
 
 ## Table of Contents
 
+- [What's New in v1.2.3](#whats-new-in-v123)
 - [What's New in v1.2.2](#whats-new-in-v122)
 - [What's New in v1.2.1](#whats-new-in-v121)
 - [What's New in v1.2.0](#whats-new-in-v110)
@@ -33,6 +34,14 @@
 - [Broker Compatibility](#broker-compatibility)
 - [License](#license)
 - [Contact](#contact)
+
+---
+
+## What's New in v1.2.3
+
+- **Automatic signature mode promotion & pre-flash verification**: `setSecurityKey()` (with RFC 2104 SHA-256 pre-hashing for keys > 64 bytes) and `setPublicKey()` automatically enable `_requireSig = true` and promote `_securityMode` to `SECURITY_HMAC_SHA256` / `SECURITY_ECDSA_SHA256`, while `_startChunkedOTA()` verifies required signature/key/checksum presence before calling `esp_ota_begin()`.
+- **Semantic anti-downgrade & `esp_app_desc_t` magic check**: Wired `_checkFirmwareVersion()` into both single-message and chunked OTA flows with monotonic semantic version comparison (`allowDowngrade(false)` by default) and validated `ESP_APP_DESC_MAGIC_WORD` in `_processImageHeader()`.
+- **Manifest metadata synchronization**: Synchronized `MQTT_OTA_VERSION` (`MQTTOTA.h`), `library.properties`, and `library.json` to `1.2.3`.
 
 ---
 

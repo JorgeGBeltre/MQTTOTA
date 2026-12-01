@@ -1,6 +1,6 @@
 #ifndef MQTT_OTA_SDK_H
 #define MQTT_OTA_SDK_H
-#define MQTT_OTA_VERSION "1.2.2"
+#define MQTT_OTA_VERSION "1.2.3"
 
 #include "esp_app_format.h"
 #include "esp_ota_ops.h"
@@ -156,6 +156,7 @@ public:
   void setMaxRetries(int maxRetries);
   void enableRollbackProtection(bool enable = true);
   void enableVersionCheck(bool enable = true);
+  void allowDowngrade(bool allow = false);
 
   // Status and queries
 
@@ -214,6 +215,7 @@ private:
     String partitionName;
     bool rollbackEnabled = true;
     bool versionCheckEnabled = true;
+    bool allowDowngrade = false;
 
     // Non-blocking restart
     bool pendingRestart = false;
@@ -366,6 +368,10 @@ inline void MQTTOTA::setAutoReset(bool autoReset) { _autoReset = autoReset; }
 
 inline void MQTTOTA::setMaxRetries(int maxRetries) {
   _otaContext.maxRetries = (maxRetries > 0) ? maxRetries : MQTT_OTA_MAX_RETRIES;
+}
+
+inline void MQTTOTA::allowDowngrade(bool allow) {
+  _otaContext.allowDowngrade = allow;
 }
 
 #endif // MQTT_OTA_SDK_H
