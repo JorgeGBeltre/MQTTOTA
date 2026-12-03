@@ -730,7 +730,10 @@ Backend                          ESP32 Device
 
 ## Backend Implementation
 
-To use MQTTOTA in your project, you'll need an MQTT server to manage OTA updates. You can implement your own backend using our reference repository:
+To use MQTTOTA in your project, you'll need an MQTT server to manage OTA updates. You can deploy our unified full-stack IoT platform or implement your own backend using our reference repositories:
+
+**Unified Full-Stack IoT Platform & Embedded MQTT Broker**
+- **Backend & Embedded Broker (`IoT.Api`):** [github.com/JorgeGBeltre/IoT.Api](https://github.com/JorgeGBeltre/IoT.Api) — .NET 8 Clean Architecture backend with an embedded multi-tenant MQTT 3.1.1 / 5.0 broker (`:1883` / `:8883` TLS) and `FirmwareOtaService` for Base64-chunked firmware rollouts (`SHA-256` / `HMAC-SHA256`), paired with **[IoT.Front](https://github.com/JorgeGBeltre/IoT.Front)** (web console) and **[IoT.App](https://github.com/JorgeGBeltre/IoT.App)** (Flutter mobile app).
 
 **MQTT Broker for OTA Updates**
 - **Repository:** [github.com/Ruben890/Mqtt-Broker](https://github.com/Ruben890/Mqtt-Broker)
@@ -766,6 +769,7 @@ The backend provides a scalable architecture for managing multiple devices simul
 ## Broker Compatibility
 
 Tested with:
+- **[IoT.Api Embedded MQTT 3.1.1 / 5.0 Broker](https://github.com/JorgeGBeltre/IoT.Api)** (`MQTTnet.Server` `:1883` / `:8883` TLS with `FirmwareOtaService` chunked OTA delivery)
 - [Mosquitto](https://mosquitto.org/) 2.0+
 - [EMQX](https://www.emqx.com/) 5.0+
 - [HiveMQ Cloud](https://www.hivemq.com/)
